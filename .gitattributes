@@ -1,0 +1,24 @@
+# Normaliza line endings: repositório usa LF, checkout no Windows usa CRLF
+* text=auto
+
+# Força LF para scripts Python e .bat (evita diff ruído)
+*.py   text eol=lf
+*.bat  text eol=crlf
+*.sh   text eol=lf
+*.md   text eol=lf
+*.txt  text eol=lf
+*.json text eol=lf
+*.yaml text eol=lf
+*.yml  text eol=lf
+*.toml text eol=lf
+*.cfg  text eol=lf
+
+# Arquivos binários — sem conversão
+*.pdf    binary
+*.png    binary
+*.jpg    binary
+*.jpeg   binary
+*.pt     binary
+*.pth    binary
+*.onnx   binary
+*.bin    binary

@@ -1,0 +1,111 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Environments
+.env
+.venv
+env/
+venv/
+ENV/
+env.bak/
+venv.bak/
+
+# Project Specific Data
+data/indexes/
+data/documents/
+data/logs/
+data/backups/
+data/docling_runtime/
+data/docling_samples/output/
+data/hf_models/
+data/hf_home/
+data/hf_cache/
+
+# Local Config Overrides
+config/*.local.yaml
+
+# Testing and Coverage
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+*.swn
+*.swo
+*.swp
+.pytest_cache/
+.pytest_tmp/
+
+# IDE and OS
+.vscode/
+.idea/
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
+*.sw?
+.DS_Store
+Thumbs.db
+
+# =============================================================================
+# Parser Benchmark — específico deste projeto
+# =============================================================================
+
+# Outputs dos parsers (gerados automaticamente — podem ser grandes)
+output/
+
+# Documentos de entrada (PDFs são privados e pesados)
+docs/
+*.pdf
+*.PDF
+
+# Arquivos de log gerados pelos parsers
+*.log
+
+# Modelos de IA (MinerU / Docling baixam modelos grandes localmente)
+models/
+*.onnx
+*.pt
+*.pth
+*.bin
+*.safetensors
+*.ckpt
+*.pkl
+*.joblib
+
+# Análise e scratch gerados pela IDE
+análise.txt
+analise.txt
+analise_critica_parser.md
+implementation_plan.md
+scratch/
+tmp/
+temp/
+*.tmp
+*.bak
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb

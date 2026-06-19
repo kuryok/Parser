@@ -1,0 +1,31 @@
+# Ambiente recomendado: Python 3.10 ou 3.11
+# Instale com:
+# pip install -r requirements.txt
+#
+# Observação:
+# - MinerU pode baixar modelos na primeira execução.
+# - Em alguns ambientes, o MinerU funciona melhor instalado via uv:
+#   pip install uv
+#   uv pip install -U "mineru[core]"
+
+
+
+# Interface
+gradio
+
+# Parser principal
+mineru[core]
+
+# Parser secundário
+docling
+
+# OCR
+rapidocr-onnxruntime
+onnxruntime
+
+# Postprocess
+ftfy
+beautifulsoup4
+markdownify
+jinja2
+tqdm

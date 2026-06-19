@@ -462,6 +462,7 @@ def repair_cell_text(text: str) -> tuple[str, list[str]]:
 def _repair_grid(
     grid: list[list[str]],
     row_has_span: list[bool],
+    domain_keywords: set[str] | None = None,
 ) -> tuple[list[list[str]], list[bool], list[str]]:
     """
     Aplica reparos à grade inteira:
@@ -517,7 +518,7 @@ def _repair_grid(
         repair_set.add("transposed_table_fixed")
 
     # 5. Repara headers
-    grid, row_has_span, header_repairs = _repair_headers(grid, row_has_span)
+    grid, row_has_span, header_repairs = _repair_headers(grid, row_has_span, domain_keywords)
     repair_set.update(header_repairs)
 
     repairs = sorted(repair_set)
@@ -717,7 +718,7 @@ _HEADER_KEYWORDS = {
 }
 
 
-def _looks_like_header_continuation_row(row: list[str]) -> bool:
+def _looks_like_header_continuation_row(row: list[str], domain_keywords: set[str] | None = None) -> bool:
     """Detecta linha logo abaixo do header que na verdade é continuação do cabeçalho.
 
     Caso comum em tabelas médicas extraídas do PDF:
@@ -725,6 +726,9 @@ def _looks_like_header_continuation_row(row: list[str]) -> bool:
 
     Essa linha deve ser mesclada ao bloco de header, não virar linha de dados.
     """
+    if domain_keywords is None:
+        domain_keywords = _HEADER_KEYWORDS
+
     if not row or len(row) < 2:
         return False
     first = _norm_row_for_compare([row[0]])[0]
@@ -736,15 +740,20 @@ def _looks_like_header_continuation_row(row: list[str]) -> bool:
     textual = [c for c in rest if not _is_numeric_cell(c)]
     if len(textual) < max(2, len(rest) * 0.6):
         return False
+
+    # Fallback estrutural puro: se não há vocabulário de domínio, confia nas métricas acima
+    if not domain_keywords:
+        return len(textual) >= 2
+
     semantic = 0
     for cell in textual:
         c = re.sub(r"\s+", " ", cell.strip().lower())
-        if c in _HEADER_KEYWORDS or any(k in c for k in _HEADER_KEYWORDS if len(k) >= 5):
+        if c in domain_keywords or any(k in c for k in domain_keywords if len(k) >= 5):
             semantic += 1
     return semantic >= 1
 
 
-def _row_is_internal_subheader(header: list[str], row: list[str]) -> bool:
+def _row_is_internal_subheader(header: list[str], row: list[str], domain_keywords: set[str] | None = None) -> bool:
     """Detecta subheader interno no corpo da tabela.
 
     Exemplo real da malária:
@@ -754,6 +763,9 @@ def _row_is_internal_subheader(header: list[str], row: list[str]) -> bool:
     Essa linha representa troca de grupo (infantil -> adulto), não dado.
     Por enquanto removemos a linha do body para evitar falso dado no RAG.
     """
+    if domain_keywords is None:
+        domain_keywords = _HEADER_KEYWORDS
+
     if not header or not row or len(row) != len(header):
         return False
 
@@ -776,7 +788,10 @@ def _row_is_internal_subheader(header: list[str], row: list[str]) -> bool:
     if any(_is_numeric_cell(c) for c in non_first):
         return False
 
-    # Compara células com partes dos headers e termos médicos conhecidos.
+    # Fallback estrutural puro: a heurística comparará apenas com o `header_text`
+    # na ausência de domain_keywords.
+
+    # Compara células com partes dos headers e termos conhecidos.
     header_text = " | ".join(header_norm)
     semantic_hits = 0
     for cell in non_first:
@@ -784,7 +799,7 @@ def _row_is_internal_subheader(header: list[str], row: list[str]) -> bool:
         if c in header_text:
             semantic_hits += 1
             continue
-        if c in _HEADER_KEYWORDS or any(k in c for k in _HEADER_KEYWORDS if len(k) >= 5):
+        if c in domain_keywords or any(k in c for k in domain_keywords if len(k) >= 5):
             semantic_hits += 1
 
     return semantic_hits >= max(1, len(non_first) // 2)
@@ -793,6 +808,7 @@ def _row_is_internal_subheader(header: list[str], row: list[str]) -> bool:
 def _remove_repeated_header_rows(
     header: list[str],
     body: list[list[str]],
+    domain_keywords: set[str] | None = None,
 ) -> tuple[list[list[str]], bool]:
     """Remove headers repetidos/subheaders internos do corpo da tabela.
 
@@ -806,7 +822,7 @@ def _remove_repeated_header_rows(
     removed = False
 
     for row in body:
-        if _row_is_internal_subheader(header, row):
+        if _row_is_internal_subheader(header, row, domain_keywords):
             removed = True
             continue
         cleaned_body.append(row)
@@ -817,6 +833,7 @@ def _remove_repeated_header_rows(
 def _repair_headers(
     grid: list[list[str]],
     row_has_span: list[bool],
+    domain_keywords: set[str] | None = None,
 ) -> tuple[list[list[str]], list[bool], set[str]]:
     """
     Repara headers:
@@ -835,7 +852,7 @@ def _repair_headers(
     # Alguns parsers deixam a última linha do cabeçalho como primeira linha do body,
     # por exemplo: ['', 'Cloroquina', 'Primaquina infantil', ...].
     # Se isso acontecer, promovemos essa linha para o bloco de header antes de mesclar.
-    while body and _looks_like_header_continuation_row(body[0]):
+    while body and _looks_like_header_continuation_row(body[0], domain_keywords):
         header_rows.append(body.pop(0))
         repairs.add("multirow_header_merged")
 
@@ -867,7 +884,7 @@ def _repair_headers(
         else:
             seen_labels[label] = 1
 
-    body, removed_repeated_header = _remove_repeated_header_rows(header, body)
+    body, removed_repeated_header = _remove_repeated_header_rows(header, body, domain_keywords)
     if removed_repeated_header:
         repairs.add("repeated_header_rows_removed")
         row_has_span = [True] + [False] * len(body)
@@ -1077,7 +1094,7 @@ def _try_malaria_special_cases(candidate: TableCandidate) -> Optional[Recognized
         or _try_malaria_table10_colspan_values(candidate)
     )
 
-def repair_table(candidate: TableCandidate) -> RecognizedTable:
+def repair_table(candidate: TableCandidate, domain_keywords: set[str] | None = None) -> RecognizedTable:
     """
     Aplica todos os reparos a um TableCandidate e retorna um RecognizedTable.
     Nunca lança exceção — se falhar, retorna estrutura com confiança baixa.
@@ -1097,7 +1114,7 @@ def repair_table(candidate: TableCandidate) -> RecognizedTable:
             warnings_list.append("empty_grid")
             return _make_failed_table(candidate, warnings_list)
 
-        grid, row_has_span, repairs_applied = _repair_grid(grid, row_has_span)
+        grid, row_has_span, repairs_applied = _repair_grid(grid, row_has_span, domain_keywords)
 
         if not grid:
             warnings_list.append("empty_after_repair")
@@ -1372,7 +1389,7 @@ def render_table_json_raw(
 # API PRINCIPAL
 # ===========================================================================
 
-def recognize_tables(text: str) -> tuple[str, TableRecognizeStats]:
+def recognize_tables(text: str, domain_keywords: set[str] | None = None) -> tuple[str, TableRecognizeStats]:
     """
     Ponto de entrada principal.
 
@@ -1397,7 +1414,7 @@ def recognize_tables(text: str) -> tuple[str, TableRecognizeStats]:
         else:
             stats.markdown_tables_found += 1
 
-        table = repair_table(cand)
+        table = repair_table(cand, domain_keywords)
 
         # Só incrementa se houver colunas, dados e confiança maior do que zero
         if table.confidence > 0 and table.columns and table.rows:
@@ -1513,9 +1530,9 @@ class TableStats:
     failed_table_snippets: list[str] = field(default_factory=list)
 
 
-def convert_html_tables(text: str) -> tuple[str, TableStats]:
+def convert_html_tables(text: str, domain_keywords: set[str] | None = None) -> tuple[str, TableStats]:
     """Compatibilidade retroativa com table.py."""
-    new_text, new_stats = recognize_tables(text)
+    new_text, new_stats = recognize_tables(text, domain_keywords)
 
     stats = TableStats(
         html_tables_found=new_stats.html_tables_found,

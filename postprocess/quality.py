@@ -162,19 +162,39 @@ def _compute_content_fidelity(raw: str, cleaned: str) -> dict:
     fuzzy_preserved = 0
     lost_examples: list[str] = []
 
-    # Limite simples para evitar custo alto em documentos enormes.
-    # Ainda é determinístico e suficiente para auditoria de prosa.
-    max_compare = 2500
+    unmatched_indices: list[int] = []
 
     for idx, rs in enumerate(raw_canon):
         if rs in clean_set:
             preserved += 1
-            continue
+        else:
+            unmatched_indices.append(idx)
 
-        matched = False
-        if len(clean_canon) <= max_compare:
-            # Threshold conservador: aceita correções leves de OCR/acento/espaço,
-            # mas não considera frases totalmente diferentes como preservadas.
+    # Fuzzy matching para os que falharam no match exato.
+    # Para documentos gigantes, limitamos o número total de comparações (O(N*M))
+    # amostrando as sentenças que falharam e extrapolando a proporção.
+    import random
+    
+    max_fuzzy_comparisons = 2_500_000
+    n_clean = len(clean_canon)
+    n_unmatched = len(unmatched_indices)
+    
+    if n_unmatched > 0:
+        if n_unmatched * n_clean <= max_fuzzy_comparisons:
+            sample_indices = unmatched_indices
+            extrapolate = False
+        else:
+            # Semente fixa para determinismo do postprocess/benchmark
+            rng = random.Random(42)
+            k = max(1, max_fuzzy_comparisons // n_clean)
+            sample_indices = rng.sample(unmatched_indices, min(k, n_unmatched))
+            extrapolate = True
+
+        matched_in_sample = 0
+        
+        for idx in sample_indices:
+            rs = raw_canon[idx]
+            matched = False
             best = 0.0
             for cs in clean_canon:
                 # Poda rápida por tamanho.
@@ -187,14 +207,21 @@ def _compute_content_fidelity(raw: str, cleaned: str) -> dict:
                 if score >= 0.86:
                     matched = True
                     break
+            
             if matched:
-                preserved += 1
-                fuzzy_preserved += 1
+                matched_in_sample += 1
+            elif len(lost_examples) < 10:
+                lost_examples.append(raw_sentences[idx][:240])
 
-        if not matched and len(lost_examples) < 10 and idx < len(raw_sentences):
-            lost_examples.append(raw_sentences[idx][:240])
+        if extrapolate:
+            ratio = matched_in_sample / len(sample_indices)
+            fuzzy_preserved = int(n_unmatched * ratio)
+        else:
+            fuzzy_preserved = matched_in_sample
 
+    preserved += fuzzy_preserved
     lost = len(raw_canon) - preserved
+    
     return {
         "sentence_preservation": round(preserved / len(raw_canon), 6),
         "raw_sentences": len(raw_canon),
@@ -203,6 +230,7 @@ def _compute_content_fidelity(raw: str, cleaned: str) -> dict:
         "fuzzy_preserved_sentences": fuzzy_preserved,
         "method": "prose_table_aware_ocr_tolerant",
         "lost_sentence_examples": lost_examples,
+        "fuzzy_extrapolated": extrapolate if n_unmatched > 0 else False,
     }
 
 # Tags HTML de tabela: <table>, </table>, <tr>, </tr>, <td ...>, </td>, <th>, </th>,

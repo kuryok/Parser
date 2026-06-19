@@ -81,10 +81,22 @@ TECH_SAFE_RULES: list[Rule] = [
 # Reparos genéricos para splits técnicos comuns gerados por OCR/parser.
 # Não são palavras de um PDF específico: são padrões formais de tokens técnicos.
 TECH_REPAIR_RULES: list[Rule] = [
+    # OCR l -> 1 e O -> 0 apenas se rodeado de números (Context Window estrita)
+    (
+        "fix_l_to_1_in_numeric_context",
+        re.compile(r"(?<=\d)\s*l\s*(?=\d)"),
+        r" 1 ",
+    ),
+    (
+        "fix_O_to_0_in_numeric_context",
+        re.compile(r"(?<=\d)O(?=\d)"),
+        r"0",
+    ),
     # Postgre SQL -> PostgreSQL, Timescale DB -> TimescaleDB, Foo API -> FooAPI.
+    # Lookbehind negativo para evitar falsos positivos em português (ex: "Fundo da API", "Ministério da Saúde SQL")
     (
         "merge_word_with_technical_acronym_suffix",
-        re.compile(r"\b([A-Z][A-Za-z]{2,})\s+(SQL|DB|API|SDK|UI|UX|IO|AI|ML|LLM|RAG|JWT|HTTP|HTTPS|REST|RPC)\b"),
+        re.compile(r"(?<!\bda )(?<!\bdo )(?<!\bde )(?<!\bna )(?<!\bno )(?<!\bem )(?<!\bpara )(?<!\bo )(?<!\ba )(?<!\bos )(?<!\bas )\b([A-Z][A-Za-z]{2,})\s+(SQL|DB|API|SDK|UI|UX|IO|AI|ML|LLM|RAG|JWT|HTTP|HTTPS|REST|RPC)\b"),
         r"\1\2",
     ),
     # Aqua Guard Pro -> AquaGuard Pro, Motion Eye AI -> MotionEye AI.
@@ -92,15 +104,14 @@ TECH_REPAIR_RULES: list[Rule] = [
     (
         "merge_two_title_words_before_technical_suffix",
         re.compile(
-            r"\b([A-Z][a-z]{2,})\s+([A-Z][a-z]{2,})(?=\s+(?:Pro|AI|DB|SQL|API|SDK|v\d+\b|V\d+\b))"
+            r"(?<!\bda )(?<!\bdo )(?<!\bde )(?<!\bna )(?<!\bno )(?<!\bem )(?<!\bpara )\b([A-Z][a-z]{2,})\s+([A-Z][a-z]{2,})(?=\s+(?:Pro|AI|DB|SQL|API|SDK|v\d+\b|V\d+\b))"
         ),
         r"\1\2",
     ),
     # Legal Engine -> LegalEngine apenas quando colado a linguagem técnica comum de componente/módulo.
-    # Mantido genérico: qualquer Palavra + Engine em contexto técnico.
     (
         "merge_title_word_engine_in_technical_context",
-        re.compile(r"\b([A-Z][A-Za-z]{2,})\s+(Engine)\b"),
+        re.compile(r"(?<!\bda )(?<!\bdo )(?<!\bde )(?<!\bna )(?<!\bno )(?<!\bem )(?<!\bpara )\b([A-Z][A-Za-z]{2,})\s+(Engine)\b"),
         r"\1\2",
     ),
 ]

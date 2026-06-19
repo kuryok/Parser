@@ -115,10 +115,29 @@ def _line_counts(lines: list[str], max_len: int = 80) -> Counter[str]:
 def _remove_repeated_short_lines(
     lines: list[str], min_count: int = 4, max_len: int = 80
 ) -> tuple[list[str], int, list[dict], int, list[dict]]:
-    counts = _line_counts(lines, max_len=max_len)
-    repeated = {line for line, count in counts.items() if count >= min_count}
+    # Coleta todos os índices onde cada candidato aparece
+    indices: dict[str, list[int]] = {}
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if 0 < len(s) <= max_len and not _is_informative_line(ln):
+            indices.setdefault(s, []).append(i)
+
+    repeated = set()
+    for s, idxs in indices.items():
+        if len(idxs) >= min_count:
+            distances = sorted([idxs[i+1] - idxs[i] for i in range(len(idxs)-1)])
+            median_dist = distances[len(distances) // 2]
+            
+            # Se a distância mediana entre ocorrências for menor ou igual a 15 linhas,
+            # trata-se de conteúdo concentrado (ex: formulário ou checklist), então preserva.
+            # Se for maior que 15, é provável que seja um cabeçalho/rodapé paginado, então remove.
+            if median_dist > 15:
+                repeated.add(s)
+
     if not repeated:
         return lines, 0, [], 0, []
+
+    counts = {s: len(idxs) for s, idxs in indices.items()}
 
     out: list[str] = []
     removed = 0

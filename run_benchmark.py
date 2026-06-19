@@ -902,6 +902,11 @@ def main() -> int:
             "Os scores do postprocess são usados no ranking final."
         ),
     )
+    parser.add_argument(
+        "--save-baseline",
+        action="store_true",
+        help="Salva os resultados desta execução como baseline de regressão em output/baseline.json.",
+    )
 
     # Flags internas para o worker isolado do Docling (não use diretamente).
     parser.add_argument("--_docling-worker", action="store_true", help=argparse.SUPPRESS)
@@ -953,6 +958,18 @@ def main() -> int:
             print("[postprocess] Continuando sem pós-processamento.")
 
     postprocess_outdir = OUTPUT_DIR / "postprocess"
+    
+    # Carrega baseline se existir
+    baseline: dict[tuple[str, str], float] = {}
+    baseline_path = OUTPUT_DIR / "baseline.json"
+    if baseline_path.exists():
+        try:
+            baseline_data = json.loads(baseline_path.read_text(encoding="utf-8"))
+            for r in baseline_data.get("results", []):
+                if r.get("postprocess_score") is not None:
+                    baseline[(r["parser"], r["file"])] = float(r["postprocess_score"])
+        except Exception:
+            pass
 
     print(f"Arquivos encontrados: {len(files)}")
     for input_file in files:
@@ -965,6 +982,12 @@ def main() -> int:
             print(f"   {result.status} em {result.seconds:.2f}s")
             if _process_markdown and result.status == "ok" and result.markdown_file:
                 result = _run_postprocess(result, _process_markdown, postprocess_outdir)
+                if result.postprocess_score is not None:
+                    base_score = baseline.get((result.parser, input_file.name))
+                    if base_score is not None:
+                        diff = result.postprocess_score - base_score
+                        if diff < -5.0:
+                            print(f"   ⚠️ [ALERTA DE REGRESSÃO] Score caiu {abs(diff):.1f} pontos! (Baseline: {base_score:.1f} -> Atual: {result.postprocess_score:.1f})")
 
         if args.parser in {"both", "docling"}:
             print(f"-> Docling (device={device})...")
@@ -973,6 +996,12 @@ def main() -> int:
             print(f"   {result.status} em {result.seconds:.2f}s")
             if _process_markdown and result.status == "ok" and result.markdown_file:
                 result = _run_postprocess(result, _process_markdown, postprocess_outdir)
+                if result.postprocess_score is not None:
+                    base_score = baseline.get((result.parser, input_file.name))
+                    if base_score is not None:
+                        diff = result.postprocess_score - base_score
+                        if diff < -5.0:
+                            print(f"   ⚠️ [ALERTA DE REGRESSÃO] Score caiu {abs(diff):.1f} pontos! (Baseline: {base_score:.1f} -> Atual: {result.postprocess_score:.1f})")
 
     comparisons = build_comparisons(files, results)
 
@@ -986,6 +1015,10 @@ def main() -> int:
     print("Veja o JSON em: output/report.json")
     if args.postprocess:
         print("Veja os resultados do postprocess em: output/postprocess/")
+
+    if args.save_baseline:
+        shutil.copy2(OUTPUT_DIR / "report.json", baseline_path)
+        print(f"\n[baseline] Baseline de regressão salvo com sucesso em: {baseline_path}")
 
     return 0
 

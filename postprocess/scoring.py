@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+
 """
 Scoring agregado determinístico para comparação de parsers no pipeline RAG.
 
@@ -7,7 +8,10 @@ Princípio da versão refatorada:
 - não punir duas vezes documentos com tabelas HTML bem convertidas;
 - separar perda real de conteúdo de compressão estrutural HTML→Markdown;
 - manter compatibilidade com o schema antigo (`total`, `grade`, `components`,
-  `weights`, `breakdown`).
+  `weights`, `breakdown`);
+- ajustar pesos automaticamente ao perfil do documento (text_heavy /
+  table_heavy / balanced) para que o score reflita o que realmente importa
+  para RAG naquele tipo de documento.
 """
 
 
@@ -59,6 +63,123 @@ def _table_health(quality: dict, table_stats: dict | None = None) -> dict:
         "clean_removed_lines": removed,
     }
 
+
+# ---------------------------------------------------------------------------
+# Perfil do documento — inferência automática
+# ---------------------------------------------------------------------------
+
+_PROFILE_WEIGHTS: dict[str, dict[str, float]] = {
+    # Documento sem tabelas ou com pouquíssimas: texto é tudo.
+    # Penalizar tabelas ausentes seria ruído — damos mais peso à retenção.
+    "text_heavy": {
+        "retention":  0.50,
+        "noise":      0.30,
+        "tables":     0.10,
+        "structure":  0.10,
+    },
+    # Documento dominado por tabelas HTML/Markdown:
+    # a conversão correta das tabelas é crítica para RAG.
+    "table_heavy": {
+        "retention":  0.30,
+        "noise":      0.25,
+        "tables":     0.35,
+        "structure":  0.10,
+    },
+    # Caso geral — mantém os pesos anteriores para não mudar comportamento
+    # em documentos mistos onde nenhum critério domina claramente.
+    "balanced": {
+        "retention":  0.40,
+        "noise":      0.30,
+        "tables":     0.20,
+        "structure":  0.10,
+    },
+}
+
+# Limiares para classificação
+_TABLE_HEAVY_HTML_MIN   = 5    # nº de tabelas HTML encontradas
+_TABLE_HEAVY_MD_MIN     = 4    # nº de pipe-tables Markdown encontradas
+_TABLE_HEAVY_RATIO_MIN  = 0.08 # proporção de linhas de tabela no texto limpo
+_TEXT_HEAVY_MAX_TABLES  = 1    # máximo de tabelas para considerar "text_heavy"
+
+
+def _infer_doc_profile(quality: dict, table_stats: dict | None = None) -> tuple[str, dict]:
+    """Classifica o documento em 'text_heavy', 'table_heavy' ou 'balanced'.
+
+    Usa apenas sinais já disponíveis no dict de quality — sem custo adicional.
+    Retorna (perfil, sinais_usados) para auditoria no campo `diagnostics`.
+
+    Critérios:
+      table_heavy — qualquer um dos abaixo:
+        - html_tables_found >= _TABLE_HEAVY_HTML_MIN
+        - markdown_tables_found >= _TABLE_HEAVY_MD_MIN
+        - is_table_heavy e table_volume_compression_expected (muitas tabelas
+          que foram comprimidas HTML→MD — sinal forte de documento tabular)
+        - proporção de linhas de tabela no texto limpo >= _TABLE_HEAVY_RATIO_MIN
+
+      text_heavy — todos os abaixo:
+        - html_tables_found <= _TEXT_HEAVY_MAX_TABLES
+        - markdown_tables_found <= _TEXT_HEAVY_MAX_TABLES
+        - not is_table_heavy
+
+      balanced — qualquer outro caso
+    """
+    th = _table_health(quality, table_stats)
+    ts = table_stats or quality.get("table_stats", {}) or {}
+    clean_m = quality.get("cleaned", {}) or {}
+
+    html_found   = int(th.get("html_tables_found", 0) or 0)
+    md_found     = int(clean_m.get("markdown_tables_found", 0) or 0)
+    is_th        = bool(th.get("is_table_heavy", False))
+    compression  = bool(th.get("table_volume_compression_expected", False))
+
+    # Proporção de linhas de tabela no texto limpo
+    total_lines  = max(int(clean_m.get("lines", 1) or 1), 1)
+    table_lines  = int(clean_m.get("markdown_table_lines", 0) or 0)
+    # fallback: contar pipe-tables encontradas × linhas médias por tabela (estimativa conservadora)
+    if table_lines == 0 and md_found > 0:
+        table_lines = md_found * 4  # estimativa mínima de 4 linhas por tabela
+    table_ratio  = table_lines / total_lines
+
+    signals = {
+        "html_tables_found":    html_found,
+        "markdown_tables_found": md_found,
+        "is_table_heavy":       is_th,
+        "table_volume_compression_expected": compression,
+        "table_line_ratio":     round(table_ratio, 4),
+        "total_lines":          total_lines,
+    }
+
+    # Classificação table_heavy
+    table_heavy_reasons: list[str] = []
+    if html_found >= _TABLE_HEAVY_HTML_MIN:
+        table_heavy_reasons.append(f"html_tables_found={html_found}>={_TABLE_HEAVY_HTML_MIN}")
+    if md_found >= _TABLE_HEAVY_MD_MIN:
+        table_heavy_reasons.append(f"markdown_tables_found={md_found}>={_TABLE_HEAVY_MD_MIN}")
+    if is_th and compression:
+        table_heavy_reasons.append("is_table_heavy+table_volume_compression_expected")
+    if table_ratio >= _TABLE_HEAVY_RATIO_MIN:
+        table_heavy_reasons.append(f"table_line_ratio={table_ratio:.3f}>={_TABLE_HEAVY_RATIO_MIN}")
+
+    if table_heavy_reasons:
+        signals["profile_reasons"] = table_heavy_reasons
+        return "table_heavy", signals
+
+    # Classificação text_heavy
+    if (
+        html_found <= _TEXT_HEAVY_MAX_TABLES
+        and md_found <= _TEXT_HEAVY_MAX_TABLES
+        and not is_th
+    ):
+        signals["profile_reasons"] = ["no_significant_tables"]
+        return "text_heavy", signals
+
+    signals["profile_reasons"] = ["mixed_content"]
+    return "balanced", signals
+
+
+# ---------------------------------------------------------------------------
+# Componentes de score individuais
+# ---------------------------------------------------------------------------
 
 def score_retention(quality: dict) -> float:
     """Retenção/fidelidade de conteúdo: 0–1.
@@ -171,23 +292,33 @@ def score_structure(quality: dict) -> float:
     return _clamp(caption_score - dup_penalty - orphan_penalty)
 
 
+# ---------------------------------------------------------------------------
+# Score agregado
+# ---------------------------------------------------------------------------
+
 def compute_aggregate_score(
     quality: dict,
     table_stats: dict | None = None,
 ) -> dict:
-    """Calcula score agregado 0–100 mantendo schema compatível."""
-    weights = {
-        "retention": 0.40,
-        "noise": 0.30,
-        "tables": 0.20,
-        "structure": 0.10,
-    }
+    """Calcula score agregado 0–100 com pesos dinâmicos por perfil de documento.
+
+    O perfil é inferido automaticamente a partir dos sinais do quality dict:
+      - text_heavy  → documentos sem tabelas expressivas (leis, contratos, prosa)
+      - table_heavy → documentos dominados por tabelas HTML/Markdown
+      - balanced    → caso geral / misto
+
+    O schema de saída é compatível com versões anteriores: `total`, `grade`,
+    `components`, `weights`, `breakdown`. O campo `diagnostics` é enriquecido
+    com `doc_profile` e `profile_signals` para auditabilidade.
+    """
+    profile, profile_signals = _infer_doc_profile(quality, table_stats)
+    weights = _PROFILE_WEIGHTS[profile]
 
     components = {
-        "retention": score_retention(quality),
-        "noise": score_noise(quality, table_stats),
-        "tables": score_tables(quality, table_stats),
-        "structure": score_structure(quality),
+        "retention":  score_retention(quality),
+        "noise":      score_noise(quality, table_stats),
+        "tables":     score_tables(quality, table_stats),
+        "structure":  score_structure(quality),
     }
 
     total = sum(components[k] * weights[k] for k in weights) * 100
@@ -205,16 +336,20 @@ def compute_aggregate_score(
         grade = "F"
 
     return {
-        "total": round(total, 2),
-        "grade": grade,
+        "total":      round(total, 2),
+        "grade":      grade,
         "components": {k: round(v, 4) for k, v in components.items()},
-        "weights": weights,
-        "breakdown": breakdown,
+        "weights":    weights,
+        "breakdown":  breakdown,
         "diagnostics": {
+            "doc_profile":    profile,
+            "profile_signals": profile_signals,
             "retention_mode": (
-                "table_aware" if _table_health(quality).get("table_volume_compression_expected") else "standard"
+                "table_aware"
+                if _table_health(quality).get("table_volume_compression_expected")
+                else "standard"
             ),
-            "table_health": _table_health(quality, table_stats),
+            "table_health":   _table_health(quality, table_stats),
         },
     }
 
@@ -234,9 +369,10 @@ def compare_parsers(summaries: list[dict]) -> dict:
         by_parser.setdefault(parser, []).append(score)
         details.setdefault(parser, []).append(
             {
-                "source_name": item.get("source_name"),
-                "score": score,
-                "grade": item.get("aggregate_score", {}).get("grade"),
+                "source_name":    item.get("source_name"),
+                "score":          score,
+                "grade":          item.get("aggregate_score", {}).get("grade"),
+                "doc_profile":    item.get("aggregate_score", {}).get("diagnostics", {}).get("doc_profile"),
                 "warnings_count": len(item.get("warnings", [])),
             }
         )
@@ -245,13 +381,13 @@ def compare_parsers(summaries: list[dict]) -> dict:
     for parser, scores in by_parser.items():
         ranking.append(
             {
-                "parser": parser,
-                "mean_score": round(mean(scores), 2),
+                "parser":       parser,
+                "mean_score":   round(mean(scores), 2),
                 "median_score": round(median(scores), 2),
-                "min_score": round(min(scores), 2),
-                "max_score": round(max(scores), 2),
-                "n_docs": len(scores),
-                "documents": details[parser],
+                "min_score":    round(min(scores), 2),
+                "max_score":    round(max(scores), 2),
+                "n_docs":       len(scores),
+                "documents":    details[parser],
             }
         )
 

@@ -143,7 +143,13 @@ def _remove_last_child_if(parent: Node, node: Node) -> bool:
     return False
 
 
-def build_tree(markdown: str, *, source_file: str | None = None, parser: str | None = None) -> dict:
+def build_tree(
+    markdown: str, 
+    *, 
+    source_file: str | None = None, 
+    parser: str | None = None,
+    recognized_tables_json: list[dict] | None = None,
+) -> dict:
     counter: dict[str, int] = {}
     root = Node(
         id="document_00001",
@@ -167,6 +173,9 @@ def build_tree(markdown: str, *, source_file: str | None = None, parser: str | N
     # title normalizado -> lista de nodes `section`, para detecção de headings repetidos.
     heading_nodes_by_norm: dict[str, list[Node]] = {}
 
+    table_meta_queue = recognized_tables_json or []
+    table_index = 0
+
     def reset_table_context(*, keep_for_continuation: bool = False) -> None:
         nonlocal last_table_node, last_table_caption, can_inherit_caption
         if keep_for_continuation:
@@ -176,7 +185,7 @@ def build_tree(markdown: str, *, source_file: str | None = None, parser: str | N
         can_inherit_caption = False
 
     def flush_table_with_caption() -> None:
-        nonlocal last_table_node, last_table_caption, pending_caption, can_inherit_caption
+        nonlocal last_table_node, last_table_caption, pending_caption, can_inherit_caption, table_index
         if not table_buffer:
             return
 
@@ -184,9 +193,6 @@ def build_tree(markdown: str, *, source_file: str | None = None, parser: str | N
         inherited = False
         inherited_from_id: str | None = None
 
-        # Tabela de continuação: duas pipe-tables consecutivas sob a mesma legenda,
-        # sem parágrafo textual real entre elas. Cobre casos como Tabela 3/Tabela 4
-        # divididas fisicamente em duas tabelas no PDF.
         if caption is None and can_inherit_caption and last_table_caption:
             caption = last_table_caption
             inherited = True
@@ -202,12 +208,19 @@ def build_tree(markdown: str, *, source_file: str | None = None, parser: str | N
         )
 
         if tbl_node is not None:
+            if table_index < len(table_meta_queue):
+                tmeta = table_meta_queue[table_index]
+                tbl_node.meta["confidence"] = tmeta.get("confidence", 0.0)
+                tbl_node.meta["table_warnings"] = tmeta.get("warnings", [])
+                if "prose_rendering" in tmeta:
+                    tbl_node.meta["prose_rendering"] = tmeta["prose_rendering"]
+                table_index += 1
+
             last_table_node = tbl_node
             if caption:
                 last_table_caption = caption
                 can_inherit_caption = True
             else:
-                # Tabela sem legenda não deve servir de fonte para herança futura.
                 can_inherit_caption = False
         pending_caption = None
 

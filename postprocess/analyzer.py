@@ -12,9 +12,14 @@ INLINE_HTML_TAG_RE = re.compile(r"</?(?:sup|sub|span|div|p|br)[^>]*>", re.I)
 
 # Tags de tabela HTML residuais: presença no cleaned indica falha de
 # conversão — sinal grave para RAG pois polui chunks com markup.
-TABLE_HTML_TAG_RE = re.compile(r"</?(?:table|tr|td|th|tbody|thead)[^>]*>", re.I)
+HTML_TAG_RE = re.compile(r"</?[a-z][^>]*>", re.IGNORECASE)
+HTML_TABLE_TAG_RE = re.compile(r"</?(?:table|tr|td|th|tbody|thead|tfoot|caption)[^>]*>", re.IGNORECASE)
 
-HTML_TAG_RE = re.compile(r"<\/?(?:sup|sub|span|div|p|br|table|tr|td|th|tbody|thead)[^>]*>", re.I)
+ORDINAL_INDICATOR_RE = re.compile(r"[ªº]")
+SUPERSCRIPT_DIGIT_RE = re.compile(r"[\u00b2\u00b3\u00b9\u2070\u2074-\u2079]")  # ²³¹⁰⁴⁵⁶⁷⁸⁹
+
+# Usado para checar "palavras" isoladas
+WORD_RE = re.compile(r"\b\w+\b", re.UNICODE)
 PAGE_NUMBER_RE = re.compile(r"^\s*(?:\d{1,4}|[ivxlcdm]{2,8})\s*$", re.I)
 DOT_LEADER_RE = re.compile(r"(?:\.{3,}|…{2,}|\s\.?\s?){8,}")
 JUNK_PUNCT_RE = re.compile(r"^\s*[.·•_\-–—=]{3,}\s*(?:\d+)?\s*$")
@@ -105,7 +110,7 @@ def analyze_text(text: str) -> dict:
         # Tags inline inofensivas (sup/sub/span/div/p/br):
         "html_tags": len(INLINE_HTML_TAG_RE.findall(text)),
         # Tags de tabela HTML residuais (sinal de falha de conversão):
-        "html_table_tags": len(TABLE_HTML_TAG_RE.findall(text)),
+        "html_table_tags": len(HTML_TABLE_TAG_RE.findall(text)),
         # Total combinado (para compatibilidade com código legado):
         "html_tags_total": len(HTML_TAG_RE.findall(text)),
         "html_tables": len(re.findall(r"<table\b", text, flags=re.I)),
@@ -116,6 +121,8 @@ def analyze_text(text: str) -> dict:
         "junk_punct_lines": sum(1 for ln in lines if JUNK_PUNCT_RE.match(ln)),
         "repeated_short_lines_count": len(repeated),
         "top_repeated_short_lines": dict(sorted(repeated.items(), key=lambda x: x[1], reverse=True)[:30]),
+        "ordinal_indicators": len(ORDINAL_INDICATOR_RE.findall(text)),
+        "superscript_digits": len(SUPERSCRIPT_DIGIT_RE.findall(text)),
         **table_metrics,
     }
 
@@ -138,7 +145,14 @@ def noise_score(metrics: dict) -> float:
     score += metrics.get("dot_leader_lines", 0) * 4.0
     score += metrics.get("junk_punct_lines", 0) * 3.0
     score += metrics.get("page_number_lines", 0) * 1.5
-    score += metrics.get("empty_lines", 0) / lines * 100
+    
+    # Empty lines are only noise if they significantly exceed the number of content lines.
+    # In Markdown, a 1:1 ratio (empty:non-empty) is perfectly normal.
+    empty_lines = metrics.get("empty_lines", 0)
+    non_empty = metrics.get("non_empty_lines", 1)
+    excess_empty = max(0, empty_lines - non_empty)
+    score += (excess_empty / lines) * 100
+    
     score += metrics.get("duplicate_space_runs", 0) / chars * 10000
     score += metrics.get("invisible_chars", 0) * 5.0
     score += metrics.get("markdown_tables_irregular_columns", 0) * 5.0

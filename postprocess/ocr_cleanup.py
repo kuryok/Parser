@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import html
 import re
-import unicodedata
 from collections import Counter
 from dataclasses import dataclass
 from typing import Callable, Iterable
+
+from postprocess.normalize import _protect_then_nfkc
 
 # ---------------------------------------------------------------------------
 # Segurança estrutural
@@ -121,7 +122,7 @@ class CleanupOptions:
 # ---------------------------------------------------------------------------
 
 def _normalize_base(text: str, *, stats: dict) -> str:
-    out = unicodedata.normalize("NFKC", html.unescape(text))
+    out = _protect_then_nfkc(html.unescape(text))[0]
     for name, pattern, repl in BASE_RULES:
         out, n = pattern.subn(repl, out)
         if n:
@@ -312,7 +313,9 @@ def _cleanup_table_line(
 # API pública
 # ---------------------------------------------------------------------------
 
-def cleanup_ocr_text(markdown: str, *, options: CleanupOptions | None = None) -> tuple[str, dict]:
+from postprocess.pipeline_stage import PipelineStage
+
+def cleanup_ocr_text(input_stage: PipelineStage | str, *, options: CleanupOptions | None = None) -> tuple[PipelineStage, dict]:
     """Limpeza OCR genérica pós-table_recognize, segura para RAG em lote.
 
     Objetivo:
@@ -324,11 +327,17 @@ def cleanup_ocr_text(markdown: str, *, options: CleanupOptions | None = None) ->
     Não faz:
     - correção de acento por dicionário;
     - correção semântica de palavras;
-    - remoção de linhas;
+    - remover linhas;
     - alterações em blocos de código fenced;
     - alterações em blocos JSON/config soltos;
     - mudanças que alterem quantidade de pipes em tabela.
     """
+    if isinstance(input_stage, PipelineStage):
+        assert input_stage.stage == "tables_converted", f"Expected stage 'tables_converted', got '{input_stage.stage}'"
+        markdown = input_stage.text
+    else:
+        markdown = input_stage
+
     options = options or CleanupOptions()
     stats = {
         "input_chars": len(markdown),
@@ -411,4 +420,4 @@ def cleanup_ocr_text(markdown: str, *, options: CleanupOptions | None = None) ->
     stats["output_chars"] = len(result)
     stats["chars_delta"] = stats["output_chars"] - stats["input_chars"]
     stats["rules_applied"] = dict(stats["rules_applied"])
-    return result, stats
+    return PipelineStage(text=result, stage="ocr_cleaned"), stats

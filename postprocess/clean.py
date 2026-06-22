@@ -13,7 +13,7 @@ JUNK_PUNCT_RE = re.compile(r"^\s*[.·•_\-–—=]{3,}\s*(?:\d+)?\s*$")
 DOT_LEADER_RE = re.compile(r"(?:\.{3,}|…{2,}|\s\.?\s?){8,}")
 TOC_NOISE_RE = re.compile(r"\.{4,}\s*\d{1,4}\s*$")
 BROKEN_HYPHEN_RE = re.compile(r"(?<=\w)-\n(?=\w)")
-MULTI_BLANK_RE = re.compile(r"\n{4,}")
+MULTI_BLANK_RE = re.compile(r"\n{3,}")
 
 TABLE_LINE_RE = re.compile(r"^\s*\|.*\|\s*$")
 HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s+\S+")
@@ -32,6 +32,17 @@ ASSIGNMENT_RE = re.compile(r"^\s*[A-Za-z_][\w\-]*\s*=\s*(?:\{|\[|.+)")
 ENDPOINT_RE = re.compile(r"^\s*(?:GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+/\S+", re.I)
 URL_OR_PATH_RE = re.compile(r"(?:https?://|/api/|[A-Za-z]:\\|\\\\|\./|\.\./)")
 TECH_TOKEN_RE = re.compile(r"\b(?:JWT|OAuth2|JSON|REST|API|RAG|SQL|HTTP|HTTPS|MQTT|Kafka|Redis|Qdrant|PostgreSQL|TimescaleDB|WebSocket|FastAPI|TypeScript)\b")
+
+# Headings numerados de estrutura legal/normativa não devem ser rebaixados
+# mesmo se o texto normalizado colidir após a remoção de dígitos em
+# _norm_heading (ex.: "Artigo 1º" e "Artigo 2º" normalizam para o mesmo
+# texto, mas são seções reais e distintas — rebaixá-las destrói a
+# estrutura de chunking do documento).
+LEGAL_NUMBERED_HEADING_RE = re.compile(
+    r"^(art(?:igo)?\.?|cap[íi]tulo|t[íi]tulo|se[cç][ãa]o|subse[cç][ãa]o|"
+    r"par[áa]grafo|inciso|al[íi]nea|anexo)\s*\d",
+    re.I,
+)
 
 
 def _is_table_line(line: str) -> bool:
@@ -192,13 +203,15 @@ def _protect_implicit_code_blocks(lines: list[str]) -> tuple[set[int], int]:
     return protected, blocks
 
 
+from postprocess.pipeline_stage import PipelineStage
+
 def clean_text(
-    text: str,
+    input_stage: PipelineStage | str,
     *,
     remove_repeated_short_lines: bool = True,
     remove_page_numbers: bool = True,
     remove_toc_noise: bool = False,
-) -> tuple[str, dict]:
+) -> tuple[PipelineStage, dict]:
     """Limpeza determinística, conservadora e segura para documentos técnicos.
 
     Blindagens principais:
@@ -210,6 +223,12 @@ def clean_text(
     - não remove markdown horizontal rules (---, ***, ___);
     - mantém auditoria completa em removed_lines e skipped_lines.
     """
+    if isinstance(input_stage, PipelineStage):
+        assert input_stage.stage == "ocr_cleaned", f"Expected stage 'ocr_cleaned', got '{input_stage.stage}'"
+        text = input_stage.text
+    else:
+        text = input_stage
+
     stats = {
         "input_chars": len(text),
         "removed_by_reason": {
@@ -304,9 +323,38 @@ def clean_text(
             })
         stats["skipped_lines"].extend(skipped_repeated)
 
+    # Downgrade de duplicate headings para texto normal (evita nós RAG fantasmas)
+    heading_re = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+    
+    def _norm_heading(t: str) -> str:
+        t = t.strip().lower()
+        t = re.sub(r"\d+", "", t)
+        return re.sub(r"\s+", " ", t).strip()
+
+    from collections import defaultdict
+    heading_counts = defaultdict(int)
+    for line in out:
+        m = heading_re.match(line.strip())
+        if m:
+            heading_counts[_norm_heading(m.group(2))] += 1
+            
+    final_out = []
+    for line in out:
+        m = heading_re.match(line.strip())
+        is_duplicate = bool(m and heading_counts[_norm_heading(m.group(2))] >= 2)
+        is_legal_numbered = bool(m and LEGAL_NUMBERED_HEADING_RE.match(m.group(2).strip()))
+        if is_duplicate and not is_legal_numbered:
+            # Downgrade: remove os sustenidos, mantendo o texto (sem perder contexto)
+            final_out.append(line.replace(m.group(1), "", 1).strip())
+            stats["removed_by_reason"]["duplicate_headings"] = stats["removed_by_reason"].get("duplicate_headings", 0) + 1
+        else:
+            final_out.append(line)
+            
+    out = final_out
+
     text = "\n".join(out)
-    before_blank = len(re.findall(r"\n{4,}", text))
-    text = MULTI_BLANK_RE.sub("\n\n\n", text)
+    before_blank = len(re.findall(r"\n{3,}", text))
+    text = MULTI_BLANK_RE.sub("\n\n", text)
     stats["removed_by_reason"]["extra_blank_blocks"] = before_blank
 
     text = text.strip() + "\n"
@@ -314,4 +362,4 @@ def clean_text(
     stats["chars_delta"] = stats["output_chars"] - stats["input_chars"]
     stats["total_lines_removed"] = len(stats["removed_lines"])
     stats["total_lines_skipped"] = len(stats["skipped_lines"])
-    return text, stats
+    return PipelineStage(text=text, stage="cleaned"), stats

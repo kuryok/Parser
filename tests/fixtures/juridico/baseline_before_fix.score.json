@@ -1,0 +1,39 @@
+{
+  "total": 100.0,
+  "grade": "A",
+  "components": {
+    "retention": 1.0,
+    "noise": 1.0,
+    "tables": 1.0,
+    "structure": 1.0
+  },
+  "weights": {
+    "retention": 0.4,
+    "noise": 0.3,
+    "tables": 0.2,
+    "structure": 0.1
+  },
+  "breakdown": {
+    "retention": 40.0,
+    "noise": 30.0,
+    "tables": 20.0,
+    "structure": 10.0
+  },
+  "diagnostics": {
+    "retention_mode": "standard",
+    "table_health": {
+      "is_table_heavy": false,
+      "healthy_table_conversion": true,
+      "conversion_rate": 1.0,
+      "html_tables_found": 0,
+      "html_tables_converted": 0,
+      "html_tables_failed": 0,
+      "residual_html_table_tags": 0,
+      "markdown_tables_found": 0,
+      "markdown_tables_irregular_columns": 0,
+      "markdown_tables_empty_header_cells": 0,
+      "clean_removed_lines": 0,
+      "table_volume_compression_expected": false
+    }
+  }
+}

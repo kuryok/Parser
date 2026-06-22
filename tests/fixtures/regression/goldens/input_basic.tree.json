@@ -1,0 +1,64 @@
+{
+  "id": "document_00001",
+  "type": "document",
+  "title": "input_basic.md",
+  "text": null,
+  "level": null,
+  "parent_id": null,
+  "children": [
+    {
+      "id": "section_00001",
+      "type": "section",
+      "title": "Teste de Snapshot",
+      "text": null,
+      "level": 1,
+      "parent_id": "document_00001",
+      "children": [
+        {
+          "id": "paragraph_00001",
+          "type": "paragraph",
+          "title": null,
+          "text": "Texto fora da tabela com 1ª dose e 10m² e R² = 0,98.\nE também 1º lugar.",
+          "level": null,
+          "parent_id": "section_00001",
+          "children": [],
+          "meta": {}
+        },
+        {
+          "id": "table_00001",
+          "type": "table",
+          "title": null,
+          "text": "| Col 1 | Col 2 |\n| --- | --- |\n| 1ª dose | R² = 0,98 |\n| 10m² | Normal |",
+          "level": null,
+          "parent_id": "section_00001",
+          "children": [],
+          "meta": {
+            "format": "markdown",
+            "caption_inherited": false
+          }
+        }
+      ],
+      "meta": {}
+    }
+  ],
+  "meta": {
+    "source_file": "input_basic.md",
+    "parser": "mineru",
+    "node_counts": {
+      "section": 1,
+      "paragraph": 1,
+      "table": 1
+    },
+    "orphan_lines_before_first_heading": 0,
+    "duplicate_heading_groups": 0,
+    "duplicate_heading_nodes": 0,
+    "table_count": 1,
+    "tables_with_caption": 0,
+    "tables_with_caption_direct": 0,
+    "tables_with_caption_inherited": 0,
+    "continuation_tables": 0,
+    "tables_with_footnotes": 0,
+    "tables_without_caption": 1,
+    "tables_without_footnotes": 1
+  }
+}

@@ -24,7 +24,7 @@ from __future__ import annotations
 import html as _html_module
 import re
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Optional, Callable
 
 from bs4 import BeautifulSoup
 
@@ -244,6 +244,9 @@ def _expand_html_table(table_html: str) -> tuple[list[list[str]], list[bool]]:
     row_has_span[i] = True indica que a linha i contém ou recebe span —
     sinal de cabeçalho multi-nível.
     """
+    if len(table_html) > 2_000_000:
+        raise ValueError(f"Tabela excede limite de segurança do parser (2MB): {len(table_html)} chars.")
+
     soup = BeautifulSoup(table_html, "html.parser")
     table = soup.find("table")
     if table is None:
@@ -659,14 +662,27 @@ def _maybe_fix_transposed(
 # Reparo de headers
 # ---------------------------------------------------------------------------
 
-def _top_header_block(row_has_span: list[bool]) -> int:
+def _top_header_block(grid: list[list[str]], row_has_span: list[bool]) -> int:
     """Número de linhas contíguas de header no topo."""
     n = 0
-    for s in row_has_span:
-        if s:
-            n += 1
-        else:
+    for row, has_span in zip(grid, row_has_span):
+        if not has_span:
             break
+            
+        if n > 0:
+            first_col = _norm_row_for_compare([row[0]])[0] if row else ""
+            rest = row[1:]
+            
+            # Se a primeira coluna não for vazia e o restante for numérico, paramos.
+            # Impede o colapso do corpo da tabela quando ele tem rowspan.
+            numeric_rest = sum(1 for c in rest if _is_numeric_cell(c))
+            tot_rest = sum(1 for c in rest if c.strip())
+            
+            if numeric_rest > 0 and numeric_rest >= tot_rest * 0.5:
+                if first_col and first_col not in _HEADER_KEYWORDS:
+                    break
+                    
+        n += 1
     return max(n, 1)
 
 
@@ -828,7 +844,7 @@ def _repair_headers(
     if not grid:
         return grid, row_has_span, repairs
 
-    h_end = _top_header_block(row_has_span)
+    h_end = _top_header_block(grid, row_has_span)
     header_rows = grid[:h_end]
     body = grid[h_end:]
 
@@ -878,204 +894,7 @@ def _repair_headers(
 
 
 
-def _age_like_label(text: str) -> bool:
-    t = re.sub(r"\s+", " ", (text or "")).strip().lower()
-    if not t:
-        return False
-    return bool(re.search(r"(meses?|anos?|≥\s*\d+|<\s*\d+|\d+\s*-\s*\d+\s*anos)", t)) and "kg" in t
-
-
-def _make_table_from_raw(
-    candidate: TableCandidate,
-    columns: list[str],
-    rows: list[list[str]],
-    repairs: list[str],
-    warnings_list: Optional[list[str]] = None,
-) -> RecognizedTable:
-    caption = candidate.caption_before or candidate.caption_after
-    warnings_list = warnings_list or []
-    md_text = render_table_markdown_raw(columns, rows, caption)
-    json_obj = render_table_json_raw(columns, rows, caption, repairs, warnings_list)
-    table = RecognizedTable(
-        caption=caption,
-        columns=columns,
-        rows=rows,
-        source_type=candidate.source_type,
-        markdown=md_text,
-        json_table=json_obj,
-        confidence=1.0,
-        warnings=warnings_list,
-        repairs_applied=repairs,
-        validation={},
-    )
-    validation = validate_table(table)
-    table.confidence = validation["confidence"]
-    table.warnings = validation["warnings"]
-    table.validation = validation
-    table.json_table = render_table_json_raw(columns, rows, caption, repairs, table.warnings, table.confidence)
-    return table
-
-
-
-def _split_n_values_from_colspan_cell(text: str, n: int) -> Optional[list[str]]:
-    t = re.sub(r"\s+", " ", (text or "")).strip()
-    if not t:
-        return None
-    parts = t.split(" ")
-    if len(parts) == n and all(_is_numeric_cell(p) for p in parts):
-        return parts
-    return None
-
-
-def _try_malaria_table11_mixed_infection(candidate: TableCandidate) -> Optional[RecognizedTable]:
-    """Repara padrão real MinerU da Tabela 11: infecção mista, Primaquina 4 colunas e colspan=4 no body."""
-    raw_all = candidate.raw + " " + (candidate.caption_before or "") + " " + (candidate.caption_after or "")
-    raw_l = raw_all.lower()
-    if not (
-        "esquemapara p. falci" in raw_l
-        or ("infecgoes mistasa" in raw_l and "p. vivax" in raw_l and "p. falciparum" in raw_l)
-    ):
-        return None
-
-    grid = candidate.grid
-    rows: list[list[str]] = []
-
-    adult_scheme = "Artemeter + Lumefantrina (Tabela 6) ou Artesunato + Mefloquina (Tabela 7)"
-
-    for row in grid:
-        if len(row) < 6:
-            continue
-        age = row[0].strip()
-        if not _age_like_label(age):
-            continue
-
-        age_l = age.lower()
-        dose_type = "Infantil" if ("mes" in age_l or "1-3 anos" in age_l or "4-8 anos" in age_l) else "Adulto"
-
-        scheme_raw = re.sub(r"\s+", " ", row[1].strip())
-        scheme_raw = scheme_raw.replace("+Lumefantrina", "+ Lumefantrina")
-        scheme_raw = scheme_raw.replace("Mefloquina(Tabela 7)", "Mefloquina (Tabela 7)")
-
-        # Linhas adultas: MinerU expandiu o colspan=4 repetindo a célula "1 1 1 1".
-        expanded = _split_n_values_from_colspan_cell(row[2], 4)
-        repeated_colspan_value = bool(expanded) and len(set(v.strip() for v in row[2:6])) == 1
-        if repeated_colspan_value:
-            vals = expanded or []
-            scheme = adult_scheme
-        elif all(_is_numeric_cell(v.strip()) for v in row[2:6]):
-            # Linhas normais: quatro células numéricas já separadas.
-            scheme = scheme_raw
-            vals = [v.strip() for v in row[2:6]]
-        else:
-            continue
-
-        if age_l.startswith("9-11") or age_l.startswith("12-14") or age_l.startswith("≥15"):
-            scheme = adult_scheme
-
-        rows.append([age, dose_type, scheme] + vals)
-
-    if len(rows) < 3:
-        return None
-
-    columns = [
-        "Idade/peso",
-        "Tipo",
-        "Esquema para P. falciparum - 1°a0 3°dias",
-        "Número de comprimidos por dia - Primaquina - 4°dia",
-        "Número de comprimidos por dia - Primaquina - 5°dia",
-        "Número de comprimidos por dia - Primaquina - 6° dia",
-        "Número de comprimidos por dia - Primaquina - 7°a0 10°dias",
-    ]
-    return _make_table_from_raw(candidate, columns, rows, ["malaria_table11_mixed_infection_fixed"])
-
-def _try_malaria_table9_colspan_body(candidate: TableCandidate) -> Optional[RecognizedTable]:
-    """Repara padrão real MinerU da Tabela 9: idade/peso com colspan=2 e bloco Infantil/Adulto."""
-    raw_l = (candidate.raw + " " + (candidate.caption_before or "") + " " + (candidate.caption_after or "")).lower()
-    if not ("artesunato" in raw_l and "mefloquina" in raw_l and "número de comprimidos por dia" in raw_l):
-        return None
-
-    grid = candidate.grid
-    rows: list[list[str]] = []
-    for row in grid:
-        if len(row) < 5:
-            continue
-        age = row[0].strip()
-        # expansão por colspan duplica a primeira célula; ignoramos a duplicata.
-        if not _age_like_label(age):
-            continue
-        vals = [row[2].strip(), row[3].strip(), row[4].strip()]
-        if not vals or not all(v and _is_numeric_cell(v) for v in vals):
-            continue
-        age_norm = age.lower()
-        dose_type = "Infantil" if ("mes" in age_norm or "1-5 anos" in age_norm) else "Adulto"
-        rows.append([age, dose_type] + vals)
-
-    if len(rows) < 2:
-        return None
-
-    columns = [
-        "Idade/peso",
-        "Tipo",
-        "Número de comprimidos por dia - 1° dia",
-        "Número de comprimidos por dia - 2° dia",
-        "Número de comprimidos por dia - 3° dia",
-    ]
-    return _make_table_from_raw(candidate, columns, rows, ["malaria_colspan_body_fixed"])
-
-
-def _split_two_values_from_colspan_cell(text: str) -> Optional[tuple[str, str]]:
-    t = re.sub(r"\s+", " ", (text or "")).strip()
-    if not t:
-        return None
-    parts = t.split(" ")
-    if len(parts) == 2 and all(_is_numeric_cell(p) for p in parts):
-        return parts[0], parts[1]
-    return None
-
-
-def _try_malaria_table10_colspan_values(candidate: TableCandidate) -> Optional[RecognizedTable]:
-    """Repara padrão real MinerU da Tabela 10: colspan=2 no body com dois valores em uma célula."""
-    raw_l = (candidate.raw + " " + (candidate.caption_before or "") + " " + (candidate.caption_after or "")).lower()
-    if not ("quinina" in raw_l and "doxiciclina" in raw_l and "primaquina" in raw_l and "1°,2°e 3°dias" in raw_l):
-        return None
-
-    grid = candidate.grid
-    rows: list[list[str]] = []
-    for row in grid:
-        if len(row) < 5:
-            continue
-        age = row[0].strip()
-        if not _age_like_label(age):
-            continue
-        split = _split_two_values_from_colspan_cell(row[1])
-        if not split:
-            continue
-        quinina, doxiciclina_123 = split
-        doxiciclina_45 = row[3].strip()
-        primaquina_6 = row[4].strip()
-        if not (_is_numeric_cell(doxiciclina_45) and _is_numeric_cell(primaquina_6)):
-            continue
-        rows.append([age, quinina, doxiciclina_123, doxiciclina_45, primaquina_6])
-
-    if len(rows) < 2:
-        return None
-
-    columns = [
-        "Idade/peso",
-        "Número de comprimidos por medicamento por dia - 1°,2°e 3°dias - Quinina",
-        "Número de comprimidos por medicamento por dia - 1°,2°e 3°dias - Doxiciclina",
-        "Número de comprimidos por medicamento por dia - 4°e 5° dias - Doxiciclina",
-        "Número de comprimidos por medicamento por dia - 6°dia - Primaquina",
-    ]
-    return _make_table_from_raw(candidate, columns, rows, ["malaria_colspan_values_split"])
-
-
-def _try_malaria_special_cases(candidate: TableCandidate) -> Optional[RecognizedTable]:
-    return (
-        _try_malaria_table11_mixed_infection(candidate)
-        or _try_malaria_table9_colspan_body(candidate)
-        or _try_malaria_table10_colspan_values(candidate)
-    )
+TABLE_REPAIR_HOOKS: list[Callable[[TableCandidate], Optional[RecognizedTable]]] = []
 
 def repair_table(candidate: TableCandidate) -> RecognizedTable:
     """
@@ -1086,9 +905,10 @@ def repair_table(candidate: TableCandidate) -> RecognizedTable:
     repairs_applied: list[str] = []
 
     try:
-        special = _try_malaria_special_cases(candidate)
-        if special is not None:
-            return special
+        for hook in TABLE_REPAIR_HOOKS:
+            special = hook(candidate)
+            if special is not None:
+                return special
 
         grid = [row[:] for row in candidate.grid]
         row_has_span = candidate.row_has_span[:]
@@ -1103,15 +923,20 @@ def repair_table(candidate: TableCandidate) -> RecognizedTable:
             warnings_list.append("empty_after_repair")
             return _make_failed_table(candidate, warnings_list)
 
-        h_end = _top_header_block(row_has_span)
+        h_end = _top_header_block(grid, row_has_span)
         columns = grid[0] if grid else []
         rows    = grid[h_end:] if len(grid) > h_end else []
 
         caption = candidate.caption_before or candidate.caption_after
 
+        # Serialização linha-a-prosa
+        prose_rendering = None
+        if _top_header_block(grid, row_has_span) > 1 or len(columns) > 6:
+            prose_rendering = render_table_prose(columns, rows)
+
         # Renderização
         md_text  = render_table_markdown_raw(columns, rows, caption)
-        json_obj = render_table_json_raw(columns, rows, caption, repairs_applied, warnings_list)
+        json_obj = render_table_json_raw(columns, rows, caption, repairs_applied, warnings_list, prose_rendering=prose_rendering)
 
         table = RecognizedTable(
             caption=caption,
@@ -1139,14 +964,56 @@ def repair_table(candidate: TableCandidate) -> RecognizedTable:
         return _make_failed_table(candidate, warnings_list)
 
 
+def _linear_fallback_markdown(html: str) -> Optional[str]:
+    try:
+        if len(html) > 2_000_000:
+            return None
+        soup = BeautifulSoup(html, "html.parser")
+        rows = soup.find_all("tr")
+        if not rows:
+            return None
+            
+        headers = []
+        first_row_cells = rows[0].find_all(["th", "td"])
+        for i, c in enumerate(first_row_cells):
+            text = c.get_text(" ", strip=True)
+            headers.append(text if text else f"Col {i+1}")
+            
+        lines = []
+        for r in rows[1:]:
+            cells = [c.get_text(" ", strip=True) for c in r.find_all(["th", "td"])]
+            if not any(cells):
+                continue
+            
+            pairs = []
+            for i, cell in enumerate(cells):
+                if cell:
+                    h = headers[i] if i < len(headers) else f"Col {i+1}"
+                    pairs.append(f"{h}: {cell}")
+            if pairs:
+                lines.append("- " + "; ".join(pairs))
+                
+        if not lines and headers:
+            lines.append("- " + " | ".join(headers))
+            
+        return "\n".join(lines) if lines else None
+    except Exception:
+        return None
+
 def _make_failed_table(candidate: TableCandidate, warnings: list[str]) -> RecognizedTable:
     """Retorna tabela de fallback sem modificações, com confiança zero."""
+    final_markdown = candidate.raw
+    if candidate.source_type == "html":
+        linear_md = _linear_fallback_markdown(candidate.raw)
+        if linear_md and "<table" not in linear_md and "<tr" not in linear_md:
+            final_markdown = linear_md
+
     return RecognizedTable(
         caption=candidate.caption_before or candidate.caption_after,
         columns=[],
         rows=[],
         source_type=candidate.source_type,
-        markdown=candidate.raw,
+        markdown=final_markdown,
         json_table={"error": "repair_failed", "raw": candidate.raw[:500]},
         confidence=0.0,
         warnings=warnings,
@@ -1337,6 +1204,19 @@ def render_table_markdown_raw(
     return "\n".join(parts)
 
 
+def render_table_prose(columns: list[str], rows: list[list[str]]) -> str:
+    lines = []
+    for r in rows:
+        pairs = []
+        for i, cell in enumerate(r):
+            c = cell.strip()
+            if c:
+                h = columns[i].strip() if i < len(columns) else f"Col {i+1}"
+                pairs.append(f"{h}: {c}")
+        if pairs:
+            lines.append(" | ".join(pairs))
+    return "\n".join(lines)
+
 def render_table_json(table: RecognizedTable) -> dict:
     """Renderiza um RecognizedTable como dict JSON-serializável."""
     return render_table_json_raw(
@@ -1346,6 +1226,7 @@ def render_table_json(table: RecognizedTable) -> dict:
         table.repairs_applied,
         table.warnings,
         table.confidence,
+        table.json_table.get("prose_rendering") if getattr(table, 'json_table', None) else None
     )
 
 
@@ -1356,9 +1237,10 @@ def render_table_json_raw(
     repairs_applied: Optional[list[str]] = None,
     warnings: Optional[list[str]] = None,
     confidence: float = 1.0,
+    prose_rendering: Optional[str] = None,
 ) -> dict:
     """Gera estrutura JSON para a tabela."""
-    return {
+    res = {
         "caption":         caption,
         "columns":         columns,
         "rows":            rows,
@@ -1366,6 +1248,9 @@ def render_table_json_raw(
         "warnings":        warnings or [],
         "repairs_applied": repairs_applied or [],
     }
+    if prose_rendering:
+        res["prose_rendering"] = prose_rendering
+    return res
 
 
 # ===========================================================================
@@ -1513,8 +1398,16 @@ class TableStats:
     failed_table_snippets: list[str] = field(default_factory=list)
 
 
-def convert_html_tables(text: str) -> tuple[str, TableStats]:
+from postprocess.pipeline_stage import PipelineStage
+
+def convert_html_tables(input_stage: PipelineStage | str) -> tuple[PipelineStage, TableStats]:
     """Compatibilidade retroativa com table.py."""
+    if isinstance(input_stage, PipelineStage):
+        assert input_stage.stage == "normalized", f"Expected stage 'normalized', got '{input_stage.stage}'"
+        text = input_stage.text
+    else:
+        text = input_stage
+
     new_text, new_stats = recognize_tables(text)
 
     stats = TableStats(
@@ -1529,7 +1422,7 @@ def convert_html_tables(text: str) -> tuple[str, TableStats]:
         ambiguous_header_reconstructions=0,
         failed_table_snippets=new_stats.failed_table_snippets,
     )
-    return new_text, stats
+    return PipelineStage(text=new_text, stage="tables_converted"), stats
 
 
 # ===========================================================================

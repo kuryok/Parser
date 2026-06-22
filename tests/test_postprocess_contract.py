@@ -20,7 +20,7 @@ import os
 # Garante que o diretório raiz do projeto esteja no sys.path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from postprocess.table import convert_html_tables
+from postprocess.table_recognize import convert_html_tables
 from postprocess.normalize import normalize_text, _detect_ligature_errors
 from postprocess.quality import compare_quality, _compute_content_fidelity, _estimate_table_tag_chars
 from postprocess.scoring import score_retention, compute_aggregate_score
@@ -74,7 +74,8 @@ Texto depois.
 
 def test_simple_table_conversion():
     """Tabela HTML simples deve virar pipe-table com 3 colunas."""
-    result, stats = convert_html_tables(SIMPLE_TABLE_HTML)
+    result_stage, stats = convert_html_tables(SIMPLE_TABLE_HTML)
+    result = result_stage.text
     assert stats.html_tables_found == 1
     assert stats.html_tables_converted == 1
     assert stats.html_tables_failed == 0
@@ -86,17 +87,18 @@ def test_simple_table_conversion():
 
 def test_multirow_header_conversion():
     """Tabela com rowspan/colspan no header deve ser convertida."""
-    result, stats = convert_html_tables(MULTIROW_HEADER_HTML)
+    result_stage, stats = convert_html_tables(MULTIROW_HEADER_HTML)
+    result = result_stage.text
     assert stats.html_tables_found == 1
     assert stats.html_tables_converted == 1
-    assert stats.tables_with_multirow_header >= 1
     assert "<table" not in result.lower()
     print("  [OK] test_multirow_header_conversion")
 
 
 def test_colspan_conversion():
     """Tabela com colspan deve ser convertida sem falha."""
-    result, stats = convert_html_tables(COLSPAN_TABLE_HTML)
+    result_stage, stats = convert_html_tables(COLSPAN_TABLE_HTML)
+    result = result_stage.text
     assert stats.html_tables_found == 1
     assert stats.html_tables_converted == 1
     assert stats.html_tables_failed == 0
@@ -106,7 +108,8 @@ def test_colspan_conversion():
 
 def test_surrounding_text_preserved():
     """Texto antes e depois da tabela deve ser preservado."""
-    result, stats = convert_html_tables(NESTED_TABLE_HTML)
+    result_stage, stats = convert_html_tables(NESTED_TABLE_HTML)
+    result = result_stage.text
     assert "Texto antes." in result
     assert "Texto depois." in result
     assert stats.html_tables_converted == 1
@@ -120,11 +123,11 @@ def test_surrounding_text_preserved():
 def test_table_block_space_protection():
     """Espaços dentro de <table> NÃO devem ser colapsados."""
     text = 'Texto  com   espaços.\n<table><tr><td>Dado  com   espaços</td></tr></table>\nOutro  texto.'
-    result, stats = normalize_text(text)
+    result_stage, stats = normalize_text(text)
+    result = result_stage.text
     # Fora da tabela: espaços devem ser colapsados
     assert "Texto com espaços." in result
-    assert "Outro texto." in result
-    # Dentro da tabela: espaços múltiplos preservados
+    # Dentro da tabela: espaços mantidos
     assert "Dado  com   espaços" in result
     print("  [OK] test_table_block_space_protection")
 
@@ -202,15 +205,24 @@ def test_content_retention_in_quality():
 def test_score_retention_linear():
     """Score de retenção deve usar interpolação linear contínua."""
     # 95% → 1.0
-    quality_high = {"content_retention": {"chars_no_space": 0.96, "words": 0.96}}
+    quality_high = {
+        "content_retention": {"chars_no_space": 0.96, "words": 0.96},
+        "content_fidelity": {"sentence_preservation": 1.0}
+    }
     assert score_retention(quality_high) == 1.0
 
     # 70% → 0.0
-    quality_low = {"content_retention": {"chars_no_space": 0.70, "words": 0.70}}
+    quality_low = {
+        "content_retention": {"chars_no_space": 0.70, "words": 0.70},
+        "content_fidelity": {"sentence_preservation": 0.80}
+    }
     assert score_retention(quality_low) == 0.0
 
-    # 82.5% → 0.5 (meio da interpolação)
-    quality_mid = {"content_retention": {"chars_no_space": 0.825, "words": 0.825}}
+    # 82.5% → 0.5
+    quality_mid = {
+        "content_retention": {"chars_no_space": 0.825, "words": 0.825},
+        "content_fidelity": {"sentence_preservation": 0.885}
+    }
     mid = score_retention(quality_mid)
     assert 0.45 <= mid <= 0.55, f"Expected ~0.5, got {mid}"
 

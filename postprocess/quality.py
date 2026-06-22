@@ -220,6 +220,19 @@ def _estimate_table_tag_chars(text: str) -> int:
     return sum(len(m.group(0)) for m in _TABLE_TAG_RE.finditer(text))
 
 
+def _estimate_table_tag_words(text: str) -> int:
+    """Estima quantas palavras no texto são tags HTML de tabela (markup, não conteúdo).
+
+    Usado para ajustar o denominador da retenção: tags como <table>,
+    <tr>, <td rowspan="3"> contêm palavras que inflam o raw mas não são
+    conteúdo real — removê-las é correto e não deve penalizar o score de palavras.
+    """
+    total_words = 0
+    for m in _TABLE_TAG_RE.finditer(text):
+        total_words += len(re.findall(r"\w+", m.group(0)))
+    return total_words
+
+
 
 
 # ---------------------------------------------------------------------------
@@ -375,17 +388,21 @@ def compare_quality(
     norm_no_space = max(norm_m["chars_no_space"], 1)
     norm_words = max(norm_m["words"], 1)
 
-    # Chars de tags HTML de tabela no raw que não são conteúdo real:
-    # cada tag (ex: <table>, </tr>, <td ...>) ocupa chars que inflam
+    # Chars e palavras de tags HTML de tabela no raw que não são conteúdo real:
+    # cada tag (ex: <table>, </tr>, <td rowspan="3">) ocupa espaço que infla
     # o denominador da retenção. Descontamos do baseline.
     html_table_tag_chars = _estimate_table_tag_chars(raw)
+    html_table_tag_words = _estimate_table_tag_words(raw)
+    
     adjusted_no_space = max(norm_no_space - html_table_tag_chars, 1)
+    adjusted_words = max(norm_words - html_table_tag_words, 1)
 
     content_retention = {
         "chars_no_space": round(clean_no_space / adjusted_no_space, 6),
-        "words": round(clean_m["words"] / norm_words, 6),
+        "words": round(clean_m["words"] / adjusted_words, 6),
         "baseline": "normalized_minus_html_table_tags",
         "html_table_tag_chars_discounted": html_table_tag_chars,
+        "html_table_tag_words_discounted": html_table_tag_words,
     }
 
     content_fidelity = _compute_content_fidelity(raw, cleaned)
@@ -522,6 +539,28 @@ def compare_quality(
                 f"[ATENCAO] {sp:.1%} das sentenças de prosa foram preservadas "
                 f"({lost} perdida(s)). Verificar exemplos em content_fidelity."
             )
+
+    # ── Guarda de regressão: perda de classe de caractere ────────────
+    # Detecta normalizações Unicode (NFKC e similares) que destroem
+    # marcação semântica como indicadores ordinais PT-BR (ª/º) ou
+    # superscripts matemáticos (²/³). Esses caracteres não devem diminuir
+    # entre raw e cleaned — se diminuírem, é corrupção, não limpeza.
+    raw_ordinals = raw_m.get("ordinal_indicators", 0)
+    clean_ordinals = clean_m.get("ordinal_indicators", 0)
+    if raw_ordinals > 0 and clean_ordinals < raw_ordinals:
+        w.append(
+            f"[CRITICO] Indicadores ordinais (ª/º) reduzidos de {raw_ordinals} "
+            f"para {clean_ordinals} entre raw e cleaned. Possível normalização "
+            f"Unicode destruindo marcação ordinal PT-BR (ex.: NFKC sem proteção)."
+        )
+    raw_super = raw_m.get("superscript_digits", 0)
+    clean_super = clean_m.get("superscript_digits", 0)
+    if raw_super > 0 and clean_super < raw_super:
+        w.append(
+            f"[CRITICO] Dígitos sobrescritos (², ³...) reduzidos de {raw_super} "
+            f"para {clean_super} entre raw e cleaned. Possível perda de notação "
+            f"científica/matemática (ex.: R², m²)."
+        )
 
     # ── Tags HTML residuais de tabela ────────────────────────────────
     # html_table_tags no texto limpo indica que convert_html_tables

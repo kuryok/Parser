@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import concurrent.futures
 from dataclasses import asdict
 from pathlib import Path
 
@@ -13,11 +15,22 @@ from .report import write_html_report
 from .scoring import compute_aggregate_score, compare_parsers
 from .structure import build_tree, flatten_nodes
 from .table_recognize import convert_html_tables
-from .ocr_cleanup import cleanup_ocr_text
+from .ocr_cleanup import cleanup_ocr_text, CleanupOptions
+from .pipeline_stage import PipelineStage
 
+
+from .normalize import OCR_CORRECTION_RULES
+from .domain_patches.malaria import decode_pdf_cipher, MALARIA_OCR_RULES
+if MALARIA_OCR_RULES[0] not in OCR_CORRECTION_RULES:
+    OCR_CORRECTION_RULES.extend(MALARIA_OCR_RULES)
+
+from .table_recognize import TABLE_REPAIR_HOOKS
+from .domain_patches.malaria import _try_malaria_special_cases
+if _try_malaria_special_cases not in TABLE_REPAIR_HOOKS:
+    TABLE_REPAIR_HOOKS.append(_try_malaria_special_cases)
 
 def _safe_stem(path: Path) -> str:
-    return path.stem.replace(" ", "_")
+    return path.resolve().stem.replace(" ", "_")
 
 
 def process_markdown(
@@ -27,47 +40,66 @@ def process_markdown(
     outdir: Path,
     source_name: str | None = None,
 ) -> dict:
-    input_path = Path(input_path)
+    input_path = Path(input_path).resolve()
+    outdir = Path(outdir).resolve()
     source_name = source_name or _safe_stem(input_path)
     target_dir = outdir / parser / source_name
     target_dir.mkdir(parents=True, exist_ok=True)
 
     raw = input_path.read_text(encoding="utf-8", errors="replace")
 
-    # 1. Normaliza caracteres e espaços.
-    normalized, norm_stats = normalize_text(raw)
+    # 1. Decodifica cifra do PDF e Normaliza caracteres e espaços.
+    decoded_raw, decoder_stats = decode_pdf_cipher(raw)
+    stage_raw = PipelineStage(text=decoded_raw, stage="raw_decoded")
+
+    # 1. Normalização base e unicode.
+    stage_norm, norm_stats = normalize_text(
+        stage_raw,
+        collapse_inline_spaces=True,
+        apply_ocr_corrections=True,
+    )
+    norm_stats.update(decoder_stats)
 
     # 2. Converte tabelas HTML → Markdown pipe-table.
-    converted_md, table_stats_obj = convert_html_tables(normalized)
+    stage_tables, table_stats_obj = convert_html_tables(stage_norm)
     table_stats = asdict(table_stats_obj)
 
-    # 2.5. Corrige OCR genérico depois das tabelas convertidas.
-    ocr_cleaned_md, ocr_stats = cleanup_ocr_text(converted_md)
+    # 3. Limpeza de OCR/ruído estrutural.
+    options = CleanupOptions(
+        cleanup_table_headers=True,
+        cleanup_table_text_cells=True,
+        preserve_pipe_count=True,
+        repair_generic_technical_splits=True,
+    )
+    stage_ocr, ocr_stats = cleanup_ocr_text(stage_tables, options=options)
 
-    # failed_table_snippets não é JSON-serializável de forma limpa; já
-    # está dentro do dict mas vamos manter.
+    # Limpeza final determinística
+    stage_cleaned, clean_stats = clean_text(stage_ocr)
+    cleaned = stage_cleaned.text
 
     # Rastreabilidade: registra explicitamente o delta de chars que
     # a conversão de tabelas HTML→Markdown causou, eliminando a zona
     # cinzenta entre normalize e clean na auditoria.
     table_conversion_stats = {
-        "input_chars": len(normalized),
-        "output_chars": len(converted_md),
-        "chars_delta": len(converted_md) - len(normalized),
+        "input_chars": len(stage_norm.text),
+        "output_chars": len(stage_tables.text),
+        "chars_delta": len(stage_tables.text) - len(stage_norm.text),
     }
 
-    # 3. Limpa o texto (opera sobre o Markdown com tabelas convertidas).
-    cleaned, clean_stats = clean_text(ocr_cleaned_md)
-
     # 4. Estrutura em árvore + achata em lista de nodes.
-    tree = build_tree(cleaned, source_file=input_path.name, parser=parser)
+    tree = build_tree(
+        cleaned, 
+        source_file=input_path.name, 
+        parser=parser, 
+        recognized_tables_json=table_stats.get("recognized_tables_json", [])
+    )
     flat_nodes = flatten_nodes(tree)
     structure_meta = tree.get("meta", {})
 
     # 5. Comparação de qualidade com todos os sinais disponíveis.
     quality = compare_quality(
         raw,
-        normalized,
+        stage_norm.text,
         cleaned,
         clean_stats=clean_stats,
         normalize_stats=norm_stats,
@@ -98,14 +130,14 @@ def process_markdown(
     removed_file = target_dir / f"{source_name}.removed.json"
     report_file = target_dir / "report.html"
 
-    raw_file.write_text(raw, encoding="utf-8")
-    normalized_file.write_text(normalized, encoding="utf-8")
-    cleaned_file.write_text(cleaned, encoding="utf-8")
-    tree_file.write_text(json.dumps(tree, ensure_ascii=False, indent=2), encoding="utf-8")
-    nodes_file.write_text(json.dumps(flat_nodes, ensure_ascii=False, indent=2), encoding="utf-8")
-    analysis_file.write_text(json.dumps(analysis, ensure_ascii=False, indent=2), encoding="utf-8")
-    quality_file.write_text(json.dumps(quality, ensure_ascii=False, indent=2), encoding="utf-8")
-    score_file.write_text(json.dumps(agg_score, ensure_ascii=False, indent=2), encoding="utf-8")
+    raw_file.write_text(raw, encoding="utf-8", newline="\n")
+    normalized_file.write_text(stage_norm.text, encoding="utf-8", newline="\n")
+    cleaned_file.write_text(cleaned, encoding="utf-8", newline="\n")
+    tree_file.write_text(json.dumps(tree, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
+    nodes_file.write_text(json.dumps(flat_nodes, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
+    analysis_file.write_text(json.dumps(analysis, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
+    quality_file.write_text(json.dumps(quality, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
+    score_file.write_text(json.dumps(agg_score, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
 
     # Arquivo de auditoria: lista COMPLETA de linhas removidas pelo
     # clean_text (sem limite de exemplos), para validação humana antes
@@ -131,6 +163,7 @@ def process_markdown(
     return {
         "parser": parser,
         "source_name": source_name,
+        "status": "ok",
         "input": str(input_path),
         "outdir": str(target_dir),
         "raw_md": str(raw_file),
@@ -151,6 +184,27 @@ def process_markdown(
         "table_stats": table_stats,
         "structure_meta": structure_meta,
     }
+
+def _safe_process_markdown_worker(
+    input_path: Path, parser: str, outdir: Path, source_name: str | None
+) -> dict:
+    """Worker function that catches all exceptions and returns a strict serializable dict."""
+    try:
+        return process_markdown(input_path, parser=parser, outdir=outdir, source_name=source_name)
+    except Exception as e:
+        import traceback
+        return {
+            "parser": parser,
+            "source_name": source_name or input_path.stem,
+            "status": "error",
+            "error": str(e),
+            "traceback": traceback.format_exc(),
+            "aggregate_score": {"total": 0.0, "grade": "F", "components": {"tables": 0.0, "noise": 0.0, "retention": 0.0}},
+            "retention_chars_no_space": 0.0,
+            "noise_score_raw": 0.0,
+            "noise_score_cleaned": 0.0,
+            "warnings": [f"ERROR: {e}"]
+        }
 
 
 def _iter_from_report(report_path: Path, parser: str | None) -> list[dict]:
@@ -192,42 +246,67 @@ def main() -> None:
         help="Diretório de saída. Padrão: output/postprocess.",
     )
     ap.add_argument("--source-name", default=None, help="Nome da pasta/arquivo base na saída.")
+    ap.add_argument("--timeout", type=int, default=60, help="Timeout em segundos por documento (padrão: 60).")
     args = ap.parse_args()
 
     args.outdir.mkdir(parents=True, exist_ok=True)
     summary = []
 
+    tasks = []
+    
     if args.input:
-        summary.append(
-            process_markdown(
-                args.input,
-                parser=args.parser,
-                outdir=args.outdir,
-                source_name=args.source_name,
-            )
-        )
+        input_path = Path(args.input).resolve()
+        tasks.append((input_path, args.parser, args.source_name))
     else:
-        base = args.report.parent
-        for item in _iter_from_report(args.report, args.parser):
-            md = Path(item["markdown_file"])
+        report_path = Path(args.report).resolve()
+        base = report_path.parent
+        for item in _iter_from_report(report_path, args.parser):
+            md_str = item["markdown_file"]
+            md = Path(md_str)
             if not md.is_absolute():
-                md = base.parent / md if not md.exists() else md
-            if not md.exists():
-                md2 = Path(item["markdown_file"])
-                if md2.exists():
-                    md = md2
+                if (Path.cwd() / md_str).exists():
+                    md = Path.cwd() / md_str
+                elif (base / md_str).exists():
+                    md = base / md_str
+                else:
+                    md = base.parent / md_str
+            
+            md = md.resolve()
             if not md.exists():
                 print(f"[WARN] Markdown não encontrado: {item['markdown_file']}")
                 continue
             src = Path(item.get("file", md.name)).stem.replace(" ", "_")
-            summary.append(
-                process_markdown(
-                    md,
-                    parser=item.get("parser", args.parser),
-                    outdir=args.outdir,
-                    source_name=src,
-                )
-            )
+            tasks.append((md, item.get("parser", args.parser), src))
+
+    max_workers = min(len(tasks), os.cpu_count() or 4)
+    with concurrent.futures.ProcessPoolExecutor(max_workers=max_workers) as executor:
+        future_to_doc = {
+            executor.submit(_safe_process_markdown_worker, md, parser, args.outdir, src): src
+            for (md, parser, src) in tasks
+        }
+        
+        for future in concurrent.futures.as_completed(future_to_doc, timeout=args.timeout * len(tasks)):
+            src = future_to_doc[future]
+            try:
+                # O worker já captura exceções de negócio; result() não vai subir Exception
+                # a não ser que haja um crash duro do interpretador (ex. segfault).
+                res = future.result()
+                summary.append(res)
+            except concurrent.futures.TimeoutError:
+                print(f"[TIMEOUT] Processamento excedeu limite total.")
+            except Exception as e:
+                print(f"[CRITICAL ERROR] Worker crashed para {src}: {e}")
+                summary.append({
+                    "parser": "unknown",
+                    "source_name": src,
+                    "status": "crashed",
+                    "error": str(e),
+                    "aggregate_score": {"total": 0.0, "grade": "F", "components": {"tables": 0.0, "noise": 0.0, "retention": 0.0}},
+                    "retention_chars_no_space": 0.0,
+                    "noise_score_raw": 0.0,
+                    "noise_score_cleaned": 0.0,
+                    "warnings": [f"CRASH: {e}"]
+                })
 
     # Ranking de parsers baseado nos scores agregados.
     parser_ranking = compare_parsers(summary)
@@ -239,7 +318,7 @@ def main() -> None:
     }
 
     summary_file = args.outdir / "summary.json"
-    summary_file.write_text(json.dumps(summary_out, ensure_ascii=False, indent=2), encoding="utf-8")
+    summary_file.write_text(json.dumps(summary_out, ensure_ascii=False, indent=2), encoding="utf-8", newline="\n")
 
     print(f"OK: {len(summary)} arquivo(s) processado(s).")
     print(f"Resumo: {summary_file}")

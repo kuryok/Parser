@@ -15,6 +15,8 @@ Parser/
 ├── postprocess/                 # Pipeline de pós-processamento
 │   ├── postprocess.py           # Orquestrador principal
 │   ├── normalize.py             # Normalização de caracteres e espaços
+│   ├── domain_patches/          # Heurísticas de correção isoladas por domínio
+│   │   └── malaria.py           # Patches para extração do documento doencas.pdf
 │   ├── table_recognize.py       # Conversão HTML → Markdown pipe-table
 │   ├── ocr_cleanup.py           # Limpeza de ruído OCR
 │   ├── clean.py                 # Remoção de lixo (rodapés, números de página)
@@ -130,10 +132,16 @@ Após um run com `--postprocess`, em `output/postprocess/<parser>/<documento>/`:
 | `*.cleaned.md` | **Pronto para RAG** — limpo e estruturado |
 | `*.tree.json` | Árvore hierárquica de nós |
 | `*.nodes.json` | Lista plana de nós com path de navegação |
+| `*.analysis.json` | Estatísticas brutas do raw (headings, tabelas, ruído) |
 | `*.quality.json` | Métricas detalhadas de qualidade |
 | `*.score.json` | Score agregado 0–100 |
 | `*.removed.json` | Auditoria completa de linhas removidas |
 | `report.html` | Relatório visual com comparação Raw/Normalized/Cleaned |
+
+Ao final do lote, `output/postprocess/summary.json` agrega todos os
+documentos processados e traz o ranking de parsers (`parser_ranking`) e o
+`recommended_parser` — é esse arquivo, não o de um documento individual,
+que responde "qual parser usar".
 
 ---
 
@@ -172,6 +180,15 @@ O projeto usa um sistema de scoring com 4 dimensões:
 - MinerU: `pip install mineru`
 - Docling: `pip install docling`
 - Ver `requirements.txt` para dependências completas
+
+---
+
+## Status e Issues Conhecidas
+
+Issues identificadas em revisão de código (correções priorizadas, com
+critério de aceite e validação) estão em `implementation_plan.md`. Antes de
+considerar o `.cleaned.md` como fonte confiável para produção, conferir se
+as tarefas P0/P1 desse documento já foram aplicadas.
 
 ---
 

@@ -245,4 +245,4 @@ code {{ background: #f4f4f4; padding: .1rem .3rem; border-radius: 3px; font-size
 
 </body>
 </html>"""
-    out_file.write_text(doc, encoding="utf-8")
+    out_file.write_text(doc, encoding="utf-8", newline="\n")
